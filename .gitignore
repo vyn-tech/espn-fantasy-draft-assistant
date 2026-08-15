@@ -1,0 +1,21 @@
+# Virtual environments
+.venv/
+venv/
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+
+# VS Code
+.vscode/
+
+# Ignore generated screenshots
+screenshots/*
+
+# But keep the placeholder
+!screenshots/.gitkeep
+
+# OS files
+.DS_Store
+Thumbs.db
