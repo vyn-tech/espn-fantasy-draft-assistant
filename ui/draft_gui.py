@@ -1,5 +1,7 @@
 """Tkinter UI for the ESPN Fantasy Draft Assistant."""
 
+import queue
+import threading
 import tkinter as tk
 from tkinter import ttk
 
@@ -55,6 +57,16 @@ class DraftGUI:
 
         self.draft_started = False
         self.tables = {}
+
+        # -----------------------------
+        # Background worker
+        # -----------------------------
+
+        # Worker sends detected players back to Tkinter through this queue.
+        self.result_queue = queue.Queue()
+
+        # Prevent multiple OCR workers from running at the same time.
+        self.worker_running = False
 
         # Tkinter styling.
         self.style = ttk.Style()
@@ -298,10 +310,6 @@ class DraftGUI:
     def build_layout(self):
         """Create the main UI layout."""
 
-        # -----------------------------
-        # Draft setup
-        # -----------------------------
-
         setup_frame = ttk.LabelFrame(
             self.root,
             text="Draft Setup",
@@ -313,7 +321,6 @@ class DraftGUI:
             pady=10,
         )
 
-        # Teams.
         ttk.Label(
             setup_frame,
             text="Teams:",
@@ -353,7 +360,6 @@ class DraftGUI:
             self.update_draft_positions,
         )
 
-        # Draft position.
         ttk.Label(
             setup_frame,
             text="Draft Position:",
@@ -382,7 +388,6 @@ class DraftGUI:
             pady=8,
         )
 
-        # Rounds.
         ttk.Label(
             setup_frame,
             text="Rounds:",
@@ -418,7 +423,6 @@ class DraftGUI:
             pady=8,
         )
 
-        # Draft type.
         ttk.Label(
             setup_frame,
             text="Draft Type:",
@@ -450,7 +454,6 @@ class DraftGUI:
             pady=8,
         )
 
-        # Number of displayed players.
         ttk.Label(
             setup_frame,
             text="Display Players:",
@@ -485,7 +488,6 @@ class DraftGUI:
             pady=8,
         )
 
-        # Start button.
         self.start_button = ttk.Button(
             setup_frame,
             text="START DRAFT",
@@ -500,7 +502,6 @@ class DraftGUI:
             pady=8,
         )
 
-        # Monitoring status.
         self.monitoring_label = ttk.Label(
             setup_frame,
             text="● Waiting",
@@ -685,30 +686,11 @@ class DraftGUI:
             height=5,
         )
 
-        tree.heading(
-            "player",
-            text="Player",
-        )
-
-        tree.heading(
-            "team",
-            text="Team",
-        )
-
-        tree.heading(
-            "vbd",
-            text="VBD",
-        )
-
-        tree.heading(
-            "adp",
-            text="ADP",
-        )
-
-        tree.heading(
-            "urgency",
-            text="Urgency",
-        )
+        tree.heading("player", text="Player")
+        tree.heading("team", text="Team")
+        tree.heading("vbd", text="VBD")
+        tree.heading("adp", text="ADP")
+        tree.heading("urgency", text="Urgency")
 
         tree.column(
             "player",
@@ -739,7 +721,6 @@ class DraftGUI:
             anchor="center",
         )
 
-        # Yellow urgency highlighting.
         tree.tag_configure(
             "urgent",
             background=self.urgent_background,
@@ -882,11 +863,9 @@ class DraftGUI:
 
             tree = self.tables[position]
 
-            # Remove old rows.
             for row in tree.get_children():
                 tree.delete(row)
 
-            # Add updated rows.
             for player in players:
 
                 adp = player.get(
@@ -948,30 +927,35 @@ class DraftGUI:
         self.update_roster()
         self.update_recommendations()
 
-    def check_draft(self):
-        """Capture ESPN and check whether a new player was drafted."""
+    # =========================================================
+    # BACKGROUND DRAFT DETECTION
+    # =========================================================
 
-        if not self.draft_started:
-            return
+    def detect_pick_worker(self):
+        """Run screenshot capture, OCR, and matching off the UI thread."""
 
-        # Capture latest pick.
-        screenshot_path = (
-            self.screen_reader.capture_screen()
-        )
+        try:
 
-        # Run OCR.
-        ocr_results = (
-            self.screen_reader.extract_text(
-                screenshot_path
+            # Capture ESPN.
+            screenshot_path = (
+                self.screen_reader.capture_screen()
             )
-        )
 
-        if ocr_results:
+            # Run OCR.
+            ocr_results = (
+                self.screen_reader.extract_text(
+                    screenshot_path
+                )
+            )
+
+            if not ocr_results:
+                return
 
             player_text = (
                 ocr_results[0]
             )
 
+            # Match OCR text to player.
             player, confidence = (
                 self.player_matcher.match_player(
                     player_text
@@ -979,66 +963,116 @@ class DraftGUI:
             )
 
             if (
-                player is not None
-                and confidence >= 70
+                player is None
+                or confidence < 70
+            ):
+                return
+
+            # Determine position/team.
+            if player.endswith(
+                "D/ST"
             ):
 
-                if player.endswith(
-                    "D/ST"
-                ):
+                position = "D/ST"
+                team = None
 
-                    position = "D/ST"
-                    team = None
+            else:
 
-                else:
-
-                    player_data = (
-                        self.players.get(
-                            player,
-                            {},
-                        )
-                    )
-
-                    position = (
-                        player_data.get(
-                            "position",
-                            "UNKNOWN",
-                        )
-                    )
-
-                    team = (
-                        player_data.get(
-                            "team",
-                            "UNKNOWN",
-                        )
-                    )
-
-                was_added = (
-                    self.draft_state.add_drafted_player(
+                player_data = (
+                    self.players.get(
                         player,
-                        position,
-                        team,
+                        {},
                     )
                 )
 
-                if was_added:
-
-                    self.latest_pick_label.config(
-                        text=(
-                            f"Latest Pick: "
-                            f"{player}"
-                        )
+                position = (
+                    player_data.get(
+                        "position",
+                        "UNKNOWN",
                     )
+                )
 
-                    self.refresh_display()
+                team = (
+                    player_data.get(
+                        "team",
+                        "UNKNOWN",
+                    )
+                )
 
-        # Schedule next screen check.
-        if self.draft_started:
-
-            self.root.after(
-                500,
-                self.check_draft,
+            # Send result back to the Tkinter thread.
+            self.result_queue.put(
+                {
+                    "player": player,
+                    "confidence": confidence,
+                    "position": position,
+                    "team": team,
+                }
             )
+
+        finally:
+
+            # Allow another OCR worker to start.
+            self.worker_running = False
+
+    def process_worker_results(self):
+        """Handle worker results on the main Tkinter thread."""
+
+        while not self.result_queue.empty():
+
+            result = (
+                self.result_queue.get()
+            )
+
+            player = result["player"]
+            position = result["position"]
+            team = result["team"]
+
+            was_added = (
+                self.draft_state.add_drafted_player(
+                    player,
+                    position,
+                    team,
+                )
+            )
+
+            if was_added:
+
+                self.latest_pick_label.config(
+                    text=(
+                        f"Latest Pick: "
+                        f"{player}"
+                    )
+                )
+
+                self.refresh_display()
+
+    def check_draft(self):
+        """Schedule background draft detection without freezing Tkinter."""
+
+        if not self.draft_started:
+            return
+
+        # Start a worker only if one is not
+        # currently performing OCR.
+        if not self.worker_running:
+
+            self.worker_running = True
+
+            worker = threading.Thread(
+                target=self.detect_pick_worker,
+                daemon=True,
+            )
+
+            worker.start()
+
+        # Process anything returned by the worker.
+        self.process_worker_results()
+
+        # Check again shortly.
+        self.root.after(
+            100,
+            self.check_draft,
+        )
 
     def start_draft(self):
         """Apply draft settings and begin monitoring."""
@@ -1065,7 +1099,7 @@ class DraftGUI:
         if draft_position > num_teams:
             return
 
-        # Apply settings to DraftState.
+        # Apply settings.
         self.draft_state.num_teams = (
             num_teams
         )
@@ -1109,7 +1143,6 @@ class DraftGUI:
             state="disabled"
         )
 
-        # Update monitoring indicator.
         self.monitoring_label.config(
             text="● Monitoring",
             style="Monitoring.TLabel",
@@ -1117,9 +1150,9 @@ class DraftGUI:
 
         self.refresh_display()
 
-        # Begin screen monitoring.
+        # Start live monitoring.
         self.root.after(
-            500,
+            100,
             self.check_draft,
         )
 
